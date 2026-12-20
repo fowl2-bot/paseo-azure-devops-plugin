@@ -1,0 +1,408 @@
+From 38eef0d7168e151b6a8b284d34f7dca0bb2055e7 Mon Sep 17 00:00:00 2001
+From: Paseo Agent <agent@localhost>
+Date: Sun, 20 Dec 2026 06:03:37 +0000
+Subject: [PATCH] feat(plugin): let forge plugins express query-parameter URLs
+ and read the remote
+
+Reference patch for #4985, written while porting an Azure DevOps adapter onto the
+seam. Each item below comes from running that adapter, not from reading the
+contract.
+
+- `PluginForgeUrlGrammar`'s path fields (`treeInfix`, `blobInfix`, `lineAnchor`)
+  become optional and gain `buildTreeSuffix` / `buildBlobSuffix`. Azure encodes
+  the branch and file as query parameters (`_git/{repo}?version=GB{branch}`,
+  `?path=/{file}`), so without a whole-suffix builder a plugin has to omit the
+  grammar and the branch/file "open on the web" actions disappear. The app's
+  client registry, URL builders and contribution validator consume the new
+  fields; built-in grammars are unchanged.
+- `ForgeReadOptions` now declares `remoteUrl`. The daemon already forwards the
+  origin it resolved, but the plugin contract did not say so, so an adapter
+  re-spawned `git config` on every poll.
+- `ForgeCommandFailureParams` gains `statusCode` / `responseProblem`, and the
+  toolkit's `ExecCommandOptions` gains `killSignal`, so a REST adapter can keep
+  the status it failed with and bound a CLI that ignores SIGTERM.
+
+Tests: a query-parameter grammar through the client registry and the URL
+builders, plus the validator accepting suffix-only grammars.
+---
+ packages/app/src/git/client-forge-module.ts   | 21 +++++++--
+ .../app/src/git/client-forge-registry.test.ts | 25 +++++++++++
+ packages/app/src/git/client-forge-registry.ts | 13 ++++--
+ packages/app/src/git/forge-url.test.ts        | 45 +++++++++++++++++++
+ packages/app/src/git/forge-url.ts             | 25 +++++++++--
+ packages/app/src/plugins/evaluate.test.ts     | 34 ++++++++++++++
+ packages/app/src/plugins/evaluate.ts          | 18 +++++++-
+ packages/plugin/src/forge.ts                  | 33 ++++++++++++--
+ packages/plugin/src/server/forge-toolkit.ts   |  3 ++
+ 9 files changed, 201 insertions(+), 16 deletions(-)
+
+diff --git a/packages/app/src/git/client-forge-module.ts b/packages/app/src/git/client-forge-module.ts
+index f36fb18fb..53d8b6026 100644
+--- a/packages/app/src/git/client-forge-module.ts
++++ b/packages/app/src/git/client-forge-module.ts
+@@ -21,12 +21,16 @@ export interface ForgeBrandColor {
+ export type ForgeIconColorMapping = (theme: Theme) => { color: string };
+ 
+ export interface ForgeUrlGrammar {
+-  /** Path infix before the branch in a tree URL, e.g. "/tree/", "/-/tree/". */
+-  treeInfix: string;
++  /**
++   * Path infix before the branch in a tree URL, e.g. "/tree/", "/-/tree/".
++   * Omitted by a forge that carries the branch as a query parameter and
++   * supplies {@link buildTreeSuffix} instead.
++   */
++  treeInfix?: string;
+   /** Path infix before the branch in a blob URL, e.g. "/blob/", "/-/blob/". */
+-  blobInfix: string;
++  blobInfix?: string;
+   /** Line/range anchor, e.g. github "#L1-L5" vs gitlab "#L1-5". */
+-  lineAnchor: (start: number, end?: number) => string;
++  lineAnchor?: (start: number, end?: number) => string;
+   /** Suffix for the change request's checks/pipelines overview. */
+   changeRequestChecksSuffix?: string;
+   /**
+@@ -35,6 +39,15 @@ export interface ForgeUrlGrammar {
+    * so links for another repository are never auto-attached.
+    */
+   referencePaths?: readonly ForgeReferencePath[];
++  /** Whole suffix after the repository URL for a branch view (query-parameter forges). */
++  buildTreeSuffix?: (input: { branch: string }) => string;
++  /** Whole suffix after the repository URL for a file view, same model. */
++  buildBlobSuffix?: (input: {
++    branch: string;
++    path: string;
++    lineStart?: number;
++    lineEnd?: number;
++  }) => string;
+ }
+ 
+ export interface ForgeReferencePath {
+diff --git a/packages/app/src/git/client-forge-registry.test.ts b/packages/app/src/git/client-forge-registry.test.ts
+index 729fddc8a..f96c5e1ff 100644
+--- a/packages/app/src/git/client-forge-registry.test.ts
++++ b/packages/app/src/git/client-forge-registry.test.ts
+@@ -31,6 +31,31 @@ function provider(
+   };
+ }
+ 
++describe("ClientForgeRegistry url grammar", () => {
++  it("carries a query-parameter grammar without path infixes", () => {
++    const registry = new ClientForgeRegistry();
++    registry.replaceHost("host-a", [
++      {
++        pluginId: "acme-plugin",
++        contribution: provider("Query", {
++          urlGrammar: {
++            buildTreeSuffix: ({ branch }) => `?version=GB${branch}`,
++            buildBlobSuffix: ({ branch, path, lineStart }) =>
++              `?path=/${path}&version=GB${branch}${lineStart ? `&line=${lineStart}` : ""}`,
++          },
++        }),
++      },
++    ]);
++    const grammar = registry.getHostSnapshot("host-a").logicById.get("acme")?.urlGrammar;
++    expect(grammar?.treeInfix).toBeUndefined();
++    expect(grammar?.blobInfix).toBeUndefined();
++    expect(grammar?.buildTreeSuffix?.({ branch: "main" })).toBe("?version=GBmain");
++    expect(
++      grammar?.buildBlobSuffix?.({ branch: "main", path: "src/index.ts", lineStart: 12 }),
++    ).toBe("?path=/src/index.ts&version=GBmain&line=12");
++  });
++});
++
+ describe("ClientForgeRegistry", () => {
+   it("isolates, atomically replaces, and removes providers per host while protecting built-ins", () => {
+     const registry = new ClientForgeRegistry();
+diff --git a/packages/app/src/git/client-forge-registry.ts b/packages/app/src/git/client-forge-registry.ts
+index 95cb41056..f3005957c 100644
+--- a/packages/app/src/git/client-forge-registry.ts
++++ b/packages/app/src/git/client-forge-registry.ts
+@@ -66,9 +66,16 @@ function toUrlGrammar(
+ ): ForgeUrlGrammar | undefined {
+   if (!grammar) return undefined;
+   return {
+-    treeInfix: grammar.treeInfix,
+-    blobInfix: grammar.blobInfix,
+-    lineAnchor: (start, end) => renderForgeLineAnchor(grammar.lineAnchor, start, end),
++    ...(grammar.treeInfix === undefined ? {} : { treeInfix: grammar.treeInfix }),
++    ...(grammar.blobInfix === undefined ? {} : { blobInfix: grammar.blobInfix }),
++    ...(grammar.lineAnchor === undefined
++      ? {}
++      : {
++          lineAnchor: (start: number, end?: number) =>
++            renderForgeLineAnchor(grammar.lineAnchor!, start, end),
++        }),
++    ...(grammar.buildTreeSuffix ? { buildTreeSuffix: grammar.buildTreeSuffix } : {}),
++    ...(grammar.buildBlobSuffix ? { buildBlobSuffix: grammar.buildBlobSuffix } : {}),
+     changeRequestChecksSuffix: grammar.changeRequestChecksSuffix,
+     referencePaths: grammar.referencePaths?.map(({ kind, infix, sigil }) => ({
+       kind,
+diff --git a/packages/app/src/git/forge-url.test.ts b/packages/app/src/git/forge-url.test.ts
+index c9efa7b9b..0353deec7 100644
+--- a/packages/app/src/git/forge-url.test.ts
++++ b/packages/app/src/git/forge-url.test.ts
+@@ -1,4 +1,6 @@
+ import { describe, expect, it } from "vitest";
++import type { PluginForgeClientProviderContribution } from "@getpaseo/plugin";
++import { ClientForgeRegistry } from "./client-forge-registry";
+ import {
+   buildForgeBlobUrl,
+   buildForgeBranchTreeUrl,
+@@ -7,6 +9,49 @@ import {
+   hasForgeWebUrls,
+ } from "./forge-url";
+ 
++describe("buildForgeBranchTreeUrl for a query-parameter forge", () => {
++  const contribution: PluginForgeClientProviderContribution = {
++    definition: {
++      id: "acme",
++      displayName: "Acme",
++      changeRequestAbbrev: "PR",
++      changeRequestNoun: "pull request",
++      changeRequestNumberPrefix: "!",
++      issueNumberPrefix: "#",
++      signIn: null,
++    },
++    urlGrammar: {
++      buildTreeSuffix: ({ branch }) => `?version=GB${branch}`,
++      buildBlobSuffix: ({ branch, path, lineStart, lineEnd }) => {
++        let suffix = `?path=/${path}&version=GB${branch}`;
++        if (lineStart) {
++          suffix += `&line=${lineStart}`;
++          if (lineEnd && lineEnd > lineStart) suffix += `&lineEnd=${lineEnd}`;
++        }
++        return suffix;
++      },
++    },
++  };
++  const registry = new ClientForgeRegistry();
++  registry.replaceHost("host-a", [{ pluginId: "acme-plugin", contribution }]);
++  const host = registry.getHostSnapshot("host-a");
++  const remoteUrl = "https://acme.example.com/Project/_git/repo";
++
++  it("builds the branch and file suffixes instead of a path infix", () => {
++    expect(buildForgeBranchTreeUrl("acme", { remoteUrl, branch: "main" }, host)).toBe(
++      `${remoteUrl}?version=GBmain`,
++    );
++    expect(
++      buildForgeBlobUrl(
++        "acme",
++        { remoteUrl, branch: "main", path: "src/index.ts", lineStart: 12, lineEnd: 20 },
++        host,
++      ),
++    ).toBe(`${remoteUrl}?path=/src/index.ts&version=GBmain&line=12&lineEnd=20`);
++    expect(hasForgeWebUrls("acme", host)).toBe(true);
++  });
++});
++
+ describe("buildForgeReferenceUrl", () => {
+   it.each([
+     ["github", "git@github.com:acme/repo.git", "#", null, "https://github.com/acme/repo/issues/12"],
+diff --git a/packages/app/src/git/forge-url.ts b/packages/app/src/git/forge-url.ts
+index dcc177b11..ded89e9e4 100644
+--- a/packages/app/src/git/forge-url.ts
++++ b/packages/app/src/git/forge-url.ts
+@@ -164,7 +164,14 @@ export function buildForgeBranchTreeUrl(
+   if (!grammar || !location || !branch || branch === "HEAD") {
+     return null;
+   }
+-  return `${forgeOrigin(location)}/${location.repo}${grammar.treeInfix}${encodeBranch(branch)}`;
++  const base = `${forgeOrigin(location)}/${location.repo}`;
++  if (grammar.buildTreeSuffix) {
++    return `${base}${grammar.buildTreeSuffix({ branch })}`;
++  }
++  if (!grammar.treeInfix) {
++    return null;
++  }
++  return `${base}${grammar.treeInfix}${encodeBranch(branch)}`;
+ }
+ 
+ export function buildForgeBlobUrl(
+@@ -179,9 +186,21 @@ export function buildForgeBlobUrl(
+   if (!grammar || !location || !branch || branch === "HEAD" || !filePath) {
+     return null;
+   }
++  const base = `${forgeOrigin(location)}/${location.repo}`;
++  if (grammar.buildBlobSuffix) {
++    return `${base}${grammar.buildBlobSuffix({
++      branch,
++      path: filePath,
++      ...(input.lineStart !== undefined ? { lineStart: input.lineStart } : {}),
++      ...(input.lineEnd !== undefined ? { lineEnd: input.lineEnd } : {}),
++    })}`;
++  }
++  if (!grammar.blobInfix) {
++    return null;
++  }
+   const encodedPath = filePath.split("/").map(encodeURIComponent).join("/");
+-  let url = `${forgeOrigin(location)}/${location.repo}${grammar.blobInfix}${encodeBranch(branch)}/${encodedPath}`;
+-  if (input.lineStart && input.lineStart > 0) {
++  let url = `${base}${grammar.blobInfix}${encodeBranch(branch)}/${encodedPath}`;
++  if (input.lineStart && input.lineStart > 0 && grammar.lineAnchor) {
+     url += grammar.lineAnchor(input.lineStart, input.lineEnd);
+   }
+   return url;
+diff --git a/packages/app/src/plugins/evaluate.test.ts b/packages/app/src/plugins/evaluate.test.ts
+index becb2c346..450495c58 100644
+--- a/packages/app/src/plugins/evaluate.test.ts
++++ b/packages/app/src/plugins/evaluate.test.ts
+@@ -834,6 +834,40 @@ describe("evaluatePluginClientBundle", () => {
+     ).toThrow("invalid SVG path icon");
+   });
+ 
++  it("accepts a query-parameter Forge grammar and rejects one with neither infix nor suffix", () => {
++    const forgeDef =
++      '{ id: "acme", displayName: "Acme", changeRequestAbbrev: "MR", changeRequestNoun: "merge request", changeRequestNumberPrefix: "!", issueNumberPrefix: "#", signIn: null }';
++
++    const query = evaluatePluginClientBundle(
++      "acme",
++      bundle(`
++        plugin.addForgeClientProvider({
++          definition: ${forgeDef},
++          urlGrammar: {
++            buildTreeSuffix: ({ branch }) => "?version=GB" + branch,
++            buildBlobSuffix: ({ path }) => "?path=/" + path,
++          },
++        });
++      `),
++    );
++    expect(query.forgeClientProviders?.[0]?.urlGrammar?.treeInfix).toBeUndefined();
++    expect(query.forgeClientProviders?.[0]?.urlGrammar?.buildTreeSuffix?.({ branch: "main" })).toBe(
++      "?version=GBmain",
++    );
++
++    expect(() =>
++      evaluatePluginClientBundle(
++        "acme",
++        bundle(`
++          plugin.addForgeClientProvider({
++            definition: ${forgeDef},
++            urlGrammar: { buildTreeSuffix: () => "?version=GBmain" },
++          });
++        `),
++      ),
++    ).toThrow("needs a blob infix or a blob suffix");
++  });
++
+   it("rejects duplicate workspace panel and Command Center ids", () => {
+     expect(() =>
+       evaluatePluginClientBundle(
+diff --git a/packages/app/src/plugins/evaluate.ts b/packages/app/src/plugins/evaluate.ts
+index aeae646ea..2337b1345 100644
+--- a/packages/app/src/plugins/evaluate.ts
++++ b/packages/app/src/plugins/evaluate.ts
+@@ -191,13 +191,27 @@ function normalizeForgeDefinition(
+   };
+ }
+ 
++function validateForgeUrlForm(
++  id: string,
++  kind: "tree" | "blob",
++  infix: string | undefined,
++  build: unknown,
++): void {
++  if (infix !== undefined && !infix.startsWith("/"))
++    throw new Error(`Forge provider ${id} URL infix must start with /`);
++  if (infix === undefined && !build)
++    throw new Error(`Forge provider ${id} needs a ${kind} infix or a ${kind} suffix`);
++  if (build !== undefined && typeof build !== "function")
++    throw new Error(`Forge provider ${id} has an invalid URL ${kind} suffix`);
++}
++
+ function validateForgeGrammar(
+   g: PluginForgeClientProviderContribution["urlGrammar"],
+   id: string,
+ ): void {
+   if (!g) return;
+-  if (!g.treeInfix.startsWith("/") || !g.blobInfix.startsWith("/"))
+-    throw new Error(`Forge provider ${id} URL infix must start with /`);
++  validateForgeUrlForm(id, "tree", g.treeInfix, g.buildTreeSuffix);
++  validateForgeUrlForm(id, "blob", g.blobInfix, g.buildBlobSuffix);
+   if (g.changeRequestChecksSuffix && !g.changeRequestChecksSuffix.startsWith("/"))
+     throw new Error(`Forge provider ${id} checks URL suffix must start with /`);
+   for (const ref of g.referencePaths ?? []) {
+diff --git a/packages/plugin/src/forge.ts b/packages/plugin/src/forge.ts
+index 2698ed496..67e3dacf9 100644
+--- a/packages/plugin/src/forge.ts
++++ b/packages/plugin/src/forge.ts
+@@ -74,12 +74,26 @@ export interface PluginForgeReferencePath {
+   infix: string;
+ }
+ 
++/**
++ * How a forge spells branch and file URLs. Path-based forges fill the infixes;
++ * a forge that carries the branch in a query parameter (`_git/{repo}?version=GB…`)
++ * omits them and supplies whole suffixes instead.
++ */
+ export interface PluginForgeUrlGrammar {
+-  treeInfix: string;
+-  blobInfix: string;
+-  lineAnchor: PluginForgeLineAnchor;
++  treeInfix?: string;
++  blobInfix?: string;
++  lineAnchor?: PluginForgeLineAnchor;
+   changeRequestChecksSuffix?: string;
+   referencePaths?: readonly PluginForgeReferencePath[];
++  /** Whole suffix after the repository URL for a branch view. */
++  buildTreeSuffix?: (input: { branch: string }) => string;
++  /** Whole suffix after the repository URL for a file view. */
++  buildBlobSuffix?: (input: {
++    branch: string;
++    path: string;
++    lineStart?: number;
++    lineEnd?: number;
++  }) => string;
+ }
+ 
+ export interface PluginForgeSvgPathIcon {
+@@ -384,7 +398,14 @@ export interface DisablePullRequestAutoMergeOptions {
+   prNumber: number;
+   status?: PullRequestCommandStatus | null;
+ }
+-export type ForgeReadOptions = { force?: false; reason?: string } | { force: true; reason: string };
++/**
++ * Read options the daemon may forward. `remoteUrl` is the origin remote already
++ * resolved by the workspace service; plugins can skip their own `git config`
++ * spawn when it is present.
++ */
++export type ForgeReadOptions =
++  | { force?: false; reason?: string; remoteUrl?: string | null }
++  | { force: true; reason: string; remoteUrl?: string | null };
+ export type ListPullRequestsOptions = {
+   cwd: string;
+   query?: string;
+@@ -583,6 +604,10 @@ export interface ForgeCommandFailureParams {
+   cwd: string;
+   exitCode: number | null;
+   stderr: string;
++  /** HTTP status when the failure came from a request rather than a CLI. */
++  statusCode?: number | null;
++  /** Short response classification, e.g. "invalid JSON". */
++  responseProblem?: string;
+ }
+ 
+ export class ForgeCliMissingError extends Error {
+diff --git a/packages/plugin/src/server/forge-toolkit.ts b/packages/plugin/src/server/forge-toolkit.ts
+index cb936011f..dad732740 100644
+--- a/packages/plugin/src/server/forge-toolkit.ts
++++ b/packages/plugin/src/server/forge-toolkit.ts
+@@ -29,6 +29,8 @@ export interface ExecCommandOptions {
+   maxBuffer?: number;
+   timeout?: number;
+   shell?: boolean | string;
++  /** Signal sent at the deadline; a CLI that ignores SIGTERM needs SIGKILL. */
++  killSignal?: NodeJS.Signals;
+ }
+ export interface ExecCommandResult {
+   stdout: string;
+@@ -81,6 +83,7 @@ export async function execCommand(
+     maxBuffer: options.maxBuffer ?? 10 * 1024 * 1024,
+     timeout: options.timeout,
+     shell: options.shell,
++    killSignal: options.killSignal,
+   });
+   return { stdout, stderr };
+ }
+-- 
+2.53.0
+
