@@ -1,4 +1,4 @@
-import { lstat, mkdir, readFile, symlink, unlink } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, symlink, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -11,7 +11,8 @@ if (!manifest.exports["./server/forge-toolkit"]) {
   );
 }
 for (const name of ["plugin", "protocol"]) {
-  await readFile(resolve(checkout, `packages/${name}/dist/index.d.ts`));
+  const entry = name === "protocol" ? "messages" : "index";
+  await readFile(resolve(checkout, `packages/${name}/dist/${entry}.d.ts`));
   const target = resolve(root, `node_modules/@getpaseo/${name}`);
   const stat = await lstat(target).catch((error) => {
     if (error.code !== "ENOENT") throw error;
@@ -26,5 +27,10 @@ for (const name of ["plugin", "protocol"]) {
     if (error.code !== "ENOENT") throw error;
   });
   await symlink(resolve(checkout, `packages/${name}`), target, "junction");
+}
+{
+  const target = resolve(root, "node_modules/zod");
+  await rm(target, { recursive: true, force: true });
+  await symlink(resolve(checkout, "node_modules/zod"), target, "junction");
 }
 console.log(`Linked this plugin's SDK dependencies to ${checkout}`);
